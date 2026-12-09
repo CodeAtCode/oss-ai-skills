@@ -296,8 +296,6 @@ private:
 };
 ```
 
-See references/permission-system.md for permission management patterns.
-
 ## Testing C++ Plugins
 
 ```cpp
@@ -397,7 +395,6 @@ See the following references for detailed API catalogs and patterns (loaded on d
 - **references/json-config-utils.md** - JSON configuration loading/saving utilities
 - **references/configuration-reference.md** - KConfig/KSharedConfig patterns and migration
 - **references/interface-patterns.md** - C++ interface-based design and thread-safe storage
-- **references/permission-system.md** - Permission management and access control patterns
 - **references/testing-patterns.md** - QTest patterns and mock interface implementations
 
 ## References

@@ -35,8 +35,8 @@ Django provides a batteries-included web framework with robust features out of t
 
 For deeper coverage of specific domains, see these dedicated skills:
 
-- ↳ **[django-admin](frameworks/django-admin/SKILL.md)** — Admin save_formset/get_search_results/db_index patterns
-- ↳ **[django-transaction](frameworks/django-transaction/SKILL.md)** — atomic/select_for_update/on_commit/upserts
+- ↳ **[django-admin](../django-admin/SKILL.md)** — Admin save_formset/get_search_results/db_index patterns
+- ↳ **[django-transaction](../django-transaction/SKILL.md)** — atomic/select_for_update/on_commit/upserts
 
 ---
 

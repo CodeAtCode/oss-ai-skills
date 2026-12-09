@@ -2371,4 +2371,4 @@ A surviving mutant points at a missing assertion; a cluster of survivors in pars
 - [test-mutation-assertions](#test-mutation-assertions) - Understanding mutation outcomes
 - [test-proptest-properties](#test-proptest-properties) - Property testing that kills mutant classes
 - [test-mutation-trustworthiness](#test-mutation-trustworthiness) - Safe and trustworthy runs
-- Mutation tool mechanics across languages (mutmut, cargo-mutants, Stryker): [frameworks/pytest/references/mutation-testing.md](../../../frameworks/pytest/references/mutation-testing.md)
+- Mutation tool mechanics across languages (mutmut, cargo-mutants, Stryker): the `pytest` skill, file `pytest/references/mutation-testing.md` in the skills folder

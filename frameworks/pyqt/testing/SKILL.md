@@ -550,7 +550,7 @@ Mutation testing mutates source lines and re-runs the suite; a surviving mutant 
 - Slot mutations are also noisy: label text, tooltips, and margins are cosmetic, nothing should assert them, so they survive as equivalent mutants and bury real gaps.
 - Qt-specific fork hazard: the `qapp` fixture leaves a live QApplication in the pytest process and every forked mutant worker inherits it. If mutant runs hang or segfault, switch mutmut to `process_isolation = "forkserver"`.
 
-Tool mechanics, configuration reference, and equivalent-mutant triage: see [frameworks/pytest/references/mutation-testing.md](../../pytest/references/mutation-testing.md).
+Tool mechanics, configuration reference, and equivalent-mutant triage: see the `pytest` skill, file `pytest/references/mutation-testing.md` in the skills folder.
 
 ## Exact-State Assertions vs Screenshot Oracles
 

@@ -467,7 +467,7 @@ invoice.save()
 
 ## Mutation Testing for Django
 
-Use mutation testing to verify your tests actually catch logic errors. mutmut is the standard tool for Python — tool mechanics, configuration, and the cross-tool guide (mutmut, cargo-mutants, Stryker) are canonical in [frameworks/pytest/references/mutation-testing.md](frameworks/pytest/references/mutation-testing.md); keep this section to Django-specific guidance.
+Use mutation testing to verify your tests actually catch logic errors. mutmut is the standard tool for Python — tool mechanics, configuration, and the cross-tool guide (mutmut, cargo-mutants, Stryker) are canonical in the `pytest` skill, [mutation-testing.md](../pytest/references/mutation-testing.md); keep this section to Django-specific guidance.
 
 ### Django-Specific Friction Points
 

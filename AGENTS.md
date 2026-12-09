@@ -57,4 +57,4 @@ The frontmatter `description` decides when an agent loads the skill. Write the t
 ### Verification
 
 - Before planning a skill rework, run `scripts/skill_update_report.py <skill>` to mine session evidence, and `scripts/analyze_skills.py` for baseline evaluation scores (the latter needs the OpenCode server on `127.0.0.1:18889`).
-- After edits: recheck line counts, grep for leftover duplicated sections, verify every internal link in `SKILL.md` resolves to an existing file, confirm no version downgrade happened.
+- After edits: recheck line counts, grep for leftover duplicated sections, verify every internal link in `SKILL.md` resolves to an existing file both in the repo and in an agent's flat skills folder, where skills sit side by side (from an entry file link a sibling as `../<skill>/…`; from a nested `references/` or `rules/` file name the skill and give the path from the skills folder; never use a repo-root path), and confirm no version downgrade happened.
