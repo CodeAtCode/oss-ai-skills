@@ -1,9 +1,9 @@
 ---
 name: opencode
-description: Use when developing plugins, tools, and extensions for OpenCode v1 - plugin contract, crash-prevention rules, ctx/event APIs, subagent lifecycle (abort races, compaction, orphan detection), MCP integration, testing patterns, or publishing to npm
+description: Use when developing plugins, tools, and extensions for OpenCode v2 (2.x) - plugin contract (Plugin.define, setup/dispose), ctx domains (event.subscribe, session, tool, command, storage), granular event stream, compaction and subagent handling, loader and options pitfalls, MCP integration, testing patterns, or publishing to npm
 metadata:
   author: mte90
-  version: 3.2.0
+  version: 4.0.0
   tags:
     - opencode
     - plugin
@@ -12,16 +12,13 @@ metadata:
     - tool-development
 ---
 
-> **Objective:** Use this skill to prevent host crashes, unhandled promise rejections, and race conditions in OpenCode plugins by enforcing export discipline, defensive event handling, and session abort safety.
+> **Objective:** Use this skill to build OpenCode 2.x plugins that load predictably, survive event-stream disconnects and compaction, and never crash the host — by asserting the plugin is active, guarding optional `ctx` domains, and validating event payloads before use.
 
-# OpenCode Plugin Development
+# OpenCode Plugin Development (v2)
 
-Complete, field-tested guide for developing plugins for OpenCode (v1.18+) AI coding agent.
+Field-tested guide for developing plugins for OpenCode 2.x (verified against opencode 2.5.1).
 
-> **Every rule, signature, and pattern below was verified against a production
-> plugin that went through 5 versions and 3 distinct crash classes.** The "Hard-won
-> rules" sections are non-negotiable —
-> violating them silently breaks the host.
+> **Evidence base:** every API name below was verified against a production recovery plugin ported to v2 (190+ v2-specific fix commits) plus the official 2.x docs (<https://opencode.ai/docs/plugins/>, <https://opencode.ai/docs/build/plugins/>, <https://opencode.ai/docs/build/plugins/server/>). The installed CLI is a compiled binary, so event and domain names come from the working plugin source and the official docs — when the docs and a running plugin disagree, the plugin wins. The `@opencode/plugin` package name and the granular event families below are stable; exact method sets on optional domains vary by host version, so feature-detect before calling.
 
 ---
 
@@ -29,149 +26,142 @@ Complete, field-tested guide for developing plugins for OpenCode (v1.18+) AI cod
 
 | Extension Type | Best For | Example |
 |----------------|----------|---------|
-| **Plugin (Hooks)** | Event-driven automation, custom tools, recovery logic | Auto-resume stalled sessions, enforce agent selection |
-| **Tools** | AI-triggered actions inside a plugin | `task_complete`, `commit`, custom search |
+| **Plugin (server)** | Event-driven automation, custom tools, recovery logic | Auto-resume stalled sessions, enforce agent selection |
+| **Plugin (TUI part)** | Terminal UI extensions | Custom status widgets, panels |
+| **Tools** | AI-triggered actions inside a plugin | `task_complete`, custom search |
 | **MCP Servers** | External service integrations | Databases, GitHub, filesystem, remote APIs |
 | **Skills** | Knowledge/prompt templates (this file is one) | Framework patterns, project conventions |
-| **Commands** | Interactive slash shortcuts | `/hello`, `/deploy` |
-| **Providers** | Custom LLM backends | Alternative API gateways, self-hosted models |
+| **Commands** | Interactive slash shortcuts | `/deploy`, `/hello` |
+
+A plugin package can expose parts: server (`.` or `./server`), TUI (`./tui`), GUI (`./gui-experimental`), RPC (`./rpc`). The server part's `Plugin.define` id is the plugin id.
 
 ---
 
-## The Plugin Contract (v1.18+) — Read This First
+## The v2 Plugin Contract — Read This First
 
-A plugin is an **async function** `(input, Options) => Promise<Hooks>`. It is NOT an object with `name`/`version`/`tools` fields — that shape is outdated and the host ignores it.
-
-### Type definition (from `@opencode-ai/plugin/dist/index.d.ts`)
+The v2 plugin package is **`@opencode/plugin`** (not `@opencode-ai/plugin`, which is the 1.x package). Entry shape:
 
 ```typescript
-export type Plugin = (input: PluginInput, options?: PluginOptions) => Promise<Hooks>
+import { Plugin } from "@opencode/plugin"
 
-export interface Hooks {
-  dispose?: () => Promise<void>
-  event?: (input: { event: Event }) => Promise<void>
-  config?: (input: Config) => Promise<void>
-  tool?: { [key: string]: ToolDefinition }
-  auth?: AuthHook
-  provider?: ProviderHook
-  "chat.message"?: (input: ChatMessageInput) => Promise<void>
-  "tool.execute.before"?: (input: ToolExecInput) => Promise<void>
-  "tool.execute.after"?: (input: ToolExecInput) => Promise<void>
-  "command.execute.before"?: (input: CommandExecInput) => Promise<void>
-  "command.execute.after"?: (input: CommandExecInput) => Promise<void>
+export default Plugin.define({
+  id: "my-plugin",
+  setup(ctx) {
+    // runs on load; wire up event subscriptions, tools, commands here
+    const dispose = startWork(ctx)
+    // setup may return a cleanup function, run on unload
+    return () => dispose()
+  },
+})
+```
+
+Options reach the plugin via `ctx.options`. Config lives in `opencode.json`/`opencode.jsonc` under the **plural `plugins` key** (requires opencode 2.0.5+):
+
+```jsonc
+{
+  "plugins": [
+    { "package": "my-plugin", "options": { "timeoutMs": 30000 } },
+    "./local-plugin",            // local paths must start with ./ or ../
+    "-other-plugin"              // disable directive, matched against the exported id
+  ]
 }
 ```
 
-### Correct minimal plugin
+**Do pass options only via `plugins[].options` because a config that uses any other key loads the plugin while its options silently stay at defaults.** A robust plugin falls back to reading the config file itself (`~/.config/opencode/opencode.json` or `opencode.jsonc`, both `plugins` and legacy keys) when `ctx.options` arrives empty, so a mis-keyed config still applies.
+
+Discovery also loads `.opencode/plugins/` (direct `.ts`/`.js` files and package dirs) and `~/.config/opencode/plugins/`. Downloaded packages are cached at `~/.cache/opencode/packages/<name>@*`.
+
+---
+
+## Verify the Plugin Is Actually Active — the Loader Trap
+
+A v2 host can call your plugin through **two loader paths**, and a load is not proof of activity:
+
+1. The full `setup(ctx)` loader — event stream and domains available. Active.
+2. The config-plugin service context — the host registers the plugin, then never runs a second loader. **The plugin is NOT active** even though it loaded without any error.
+
+The production case: a host provided only the service context, no `setup()` ran, and the plugin was silently inert. Detect and report:
 
 ```typescript
-import type { Plugin } from "@opencode-ai/plugin"
-import { tool } from "@opencode-ai/plugin"
-
-export const MyPlugin: Plugin = async (ctx, options) => {
-  return {
-    event: async ({ event }) => {
-      // handle events
-    },
-    config: async () => {
-      // one-time init
-    },
-    tool: {
-      my_tool: tool({
-        description: "Does something useful",
-        args: {},
-        execute: async (_args, ctx) => "ok",
-      }),
-    },
+setup(ctx) {
+  if (!ctx.event || typeof ctx.event.subscribe !== "function") {
+    // service context only — say so once, clearly, then stay inert
+    console.warn("[my-plugin] loaded without an event stream — NOT active on this host")
+    return
   }
+  // ...real setup
 }
-
-export default MyPlugin
 ```
 
-> ⚠️ **`config` hook signature**: `(input: Config) => Promise<void>`. It receives a Config object — you may ignore it but the parameter exists.
+**Do assert activity at startup and print one plain line about it because a plugin that loads silently-inert looks exactly like a broken plugin, and the user cannot tell the difference from the TUI.** Verify from the outside with `/status` inside opencode — it lists loaded plugins.
+
+**Do not emit scary warnings for healthy states because users read any red text as an error** — a "v2 config-plugin API detected" notice was repeatedly misread as a failure. One neutral info line is enough.
 
 ---
 
-## 🚨 Hard-Won Rules (violate these and the host crashes)
+## The v2 Context (`ctx`) — Domain Map
 
-These rules were discovered through real production crashes. Each one has a regression test in the reference plugin.
+`ctx` is essentially an OpenCode server client plus plugin domains. Verified domains:
 
-### Rule 1 — Only export Plugin-shaped values from the entry module
+| Domain | Shape | Notes |
+|--------|-------|-------|
+| `ctx.options` | plugin options from `plugins[].options` | may be empty — see fallback above |
+| `ctx.app.version` | host version string | era/version signal |
+| `ctx.location` | `{ directory, workspaceID?, project }` | working-directory context |
+| `ctx.event.subscribe` | `({ types?, signal? }) => AsyncIterable<Event>` | the event stream (below) |
+| `ctx.session` | session domain | `prompt`, `synthetic`, `context`, `interrupt`, `active` + full ops: `create/get/list/remove/update/move/switchAgent/switchModel/generate/command/compact/wait`, and `hook("context"\|"fork"\|"prompt")` |
+| `ctx.client` | server client, **optional** | wraps responses in `{ data }` envelopes |
+| `ctx.model.get` | `(providerID, modelID) => Model.Info` | `.limit` is the context window — no raw provider walk needed |
+| `ctx.plugin.list` | `() => Plugin.Info[]` | v2 has **no `config` domain** — use this to detect other plugins |
+| `ctx.storage` | `{ get, set?, remove? }` plugin-scoped KV | **can be `undefined`** — guard it |
+| `ctx.tool` | `{ transform, list, hook }` | see Tools below |
+| `ctx.command.transform` | register slash commands | see Commands below |
 
-**Do only export Plugin-shaped values from the entry module because OpenCode's loader calls every export as a Plugin, and non-Plugin exports crash the host.**
+**Do feature-detect optional domains (`ctx.storage`, `ctx.client`, `ctx.session.list`) before every use because hosts differ in what they expose — the production port hit `ctx.storage` being `undefined` 14 times in one day.** When a session domain method is missing, fall back to `ctx.client` — try the domain first, `try/catch`, then the client.
 
-OpenCode's plugin loader iterates **every** module export via `Object.values(module)` and treats each as a Plugin entrypoint:
+---
 
-```js
-// Inside opencode's plugin loader (deobfuscated):
-for (let N of Object.values(pluginModule)) {
-  if (typeof N !== "function") throw TypeError("Plugin export is not a function")
-  const hooks = await N(ctx, options)   // called as a Plugin!
-  pluginArray.push(hooks)
-}
-// later:
-for (let N of pluginArray) {
-  await N.config?.(config)   // crashes if N is null
-}
-```
+## Event Stream (`ctx.event.subscribe`)
 
-**If any export returns `null` → the host crashes with `null is not an object (evaluating 'N.config')`, surfaced in the TUI as `Unexpected server error. Check server logs for details.`**
+Events arrive as `{ type, created, data? }` — no `properties` bag. The stream is **step-centric and granular** (35+ types), not message-centric. Families the production plugin handles:
 
-#### ✅ Correct
+| Family | Types | Signals |
+|--------|-------|---------|
+| `session.execution.*` | `started`, `succeeded`, `failed`, `interrupted` | a model turn began/ended; `interrupted` carries a `reason` |
+| `session.step.*` | `started`, `streamed`, `ended`, `failed` | one step of a turn |
+| `session.text.*` | `started`, `delta`, `ended` | assistant text streaming (deltas in `data`) |
+| `session.reasoning.*` | `started`, `delta`, `ended` | reasoning/thinking stream |
+| `session.tool.*` | `called`, `input.started`, `input.delta`, `progress`, `success`, `failed` | tool call lifecycle |
+| `session.compaction.*` | `started`, `ended`, `failed` | context compaction ran |
+| `session.revert.*` | `staged`, `committed`, `cleared` | checkpoint/revert |
+| `session.shell.*` / `shell.*` | `started`/`ended`; `created`/`exited` | shell tool activity |
+| `session.usage.updated` | — | token/cost accounting |
+| `session.idle`, `session.deleted`, `session.synthetic`, `session.retry.scheduled` | — | lifecycle edges |
+| `permission.*` | `asked`, `replied` | permission prompts |
 
-```typescript
-// src/index.ts — ONLY Plugin exports
-export const MyPlugin: Plugin = async (ctx, options) => { ... }
-export default MyPlugin
-```
+**Do validate every `data` payload defensively (`typeof`, `Array.isArray`, `?.`) because event payloads are not guaranteed to match the documented shape — production crashes came from `todos` arriving as `{}` or `undefined`.**
 
-#### 🚫 Wrong — crashes the host
+**Do implement event-pump reconnection because the stream can disconnect mid-session and a plugin that never reconnects goes permanently deaf.** Subscribe with a `signal`, catch the stream error, resubscribe with backoff, and re-sync any state you kept (you may have missed events while disconnected).
 
-```typescript
-// src/index.ts
-export function getLastAssistantError(messages) { ... return null }  // called as Plugin, returns null, host crashes
-export function backoffMs(attempt) { return 42 }                       // called as Plugin, returns number, host crashes
-export const MyPlugin: Plugin = async (ctx, options) => { ... }
-export default MyPlugin
-```
+### No todo event
 
-#### Solution — split utilities into a separate file
+v2 has **no `todo.updated`** and no built-in todo state. Todos are an opt-in experimental tool (`experimental.todo`); a plugin that needs the list must rebuild it by subscribing to `session.tool.*` and reading `todowrite` tool parts from `ctx.session.context()` history. Maintainer guidance: "a plugin can rebuild the list with `ctx.event.subscribe()`".
 
-```typescript
-// src/index.ts — bundle entry, only Plugin exports
-export const MyPlugin: Plugin = async (ctx, options) => { ... }
-export default MyPlugin
+### Compaction resets what you were watching
 
-// src/test-utils.ts — NOT the bundle entry; tests import from here
-export function getLastAssistantError(messages) { ... }
-export function backoffMs(attempt, base, max) { ... }
-```
+Compaction is a v2 message type (often owned by a context-management plugin) that rewrites session history. **Do re-arm and reconcile your monitored state on `session.compaction.ended` because counters and latches computed from pre-compaction history no longer match the new history — the production plugin lost stall/retry counters across compaction until they were persisted in `ctx.storage` and reconciled after reload.**
 
-Tests import utilities from `./test-utils`; the bundled `dist/index.js` only exposes the Plugin. Verify with:
+---
 
-```bash
-bun -e 'const m = await import("./dist/index.js"); console.log(Object.keys(m))'
-# MUST print only: [ "MyPlugin", "default" ]
-```
+## Hard-Won Rules (violate these and the plugin breaks)
+
+### Rule 1 — Assert the plugin is active
+
+Covered above: detect the service-context-only load, say one plain line, stay inert. A silent inert plugin is indistinguishable from a broken one.
 
 ### Rule 2 — Never let an async handler throw unhandled
 
-The `event` hook is called **fire-and-forget** by the host. If `handleEvent()` rejects, it becomes an unhandled promise rejection → bun process exits → OpenCode disappears from the TUI.
-
-#### ✅ Correct
-
-```typescript
-return {
-  event: async ({ event }) => {
-    handleEvent(event).catch((e) => {
-      console.error("[my-plugin] handleEvent error:", e)
-    })
-  },
-}
-```
-
-Same rule applies to `setInterval(async () => { ... })` bodies — wrap in a `safe()` boundary:
+Event handlers run fire-and-forget inside the host process. A rejected promise can become an unhandled rejection and take the host down. Wrap every handler body and every `setInterval` callback in a `safe()` boundary:
 
 ```typescript
 async function safe<T>(fn: () => Promise<T>, label: string): Promise<T | undefined> {
@@ -183,241 +173,103 @@ async function safe<T>(fn: () => Promise<T>, label: string): Promise<T | undefin
   }
 }
 
-setInterval(() => {
-  safe(doPeriodicWork, "periodic timer").catch(() => {})
-}, 5000)
-```
-
-### Rule 3 — Validate event payloads defensively
-
-OpenCode event payloads are **not guaranteed** to match the documented shape. Real-world crashes found:
-
-- `todo.updated` events arrive with `properties.todos` as `{}` (object) or `undefined`, not an array
-- `session.status` `properties.status` is always `{ type: "idle" | "busy" | "retry" }` — never a bare string
-- Session IDs (`sessionID`) may be missing on some events
-
-#### ✅ Correct — `Array.isArray` before `.map()`/`.filter()`
-
-```typescript
-case "todo.updated": {
-  const rawTodos = (event.properties as any)?.todos
-  const todos: Array<Record<string, unknown>> = Array.isArray(rawTodos) ? rawTodos : []
-  w.todos = todos.map((t) => ({ ... }))   // safe
-  break
+for await (const event of ctx.event.subscribe({ signal })) {
+  safe(() => handleEvent(event), "event handler").catch(() => {})
 }
 ```
 
-### Rule 4 — `log()` must never rethrow
+### Rule 3 — No cross-instance state files
 
-If the OpenCode log API itself throws (network/server error), your `log()` helper's `catch` block must not propagate. Otherwise an error inside an error handler escapes:
+**Do keep per-instance state in `ctx.storage` (or per-session in memory) because a marker file shared across concurrently running opencode processes corrupts state — the production plugin's shared `.paused` file broke as soon as two opencode instances ran at once.** Process-lifetime pause is acceptable; a file in `~/.config/` that any instance reads and all instances honor is not.
 
-```typescript
-async function log(level: "info" | "warn" | "error", msg: string) {
-  try {
-    await ctx.client.app.log({ body: { service: "my-plugin", level, message: msg } })
-  } catch (e) {
-    console.error("[my-plugin] log() failed:", e instanceof Error ? e.message : e)
-    // do NOT rethrow
-  }
-}
-```
+### Rule 4 — Fingerprint subagent loops
 
-### Rule 5 — Validate `sid` before every SDK call
+Subagents can loop on the same failing command. **Do fingerprint child-session activity (hash the tool name + input, e.g. from `state.input`) and break the loop after N repeats because nobody else is watching — the parent only sees a busy child.** On detection: nudge with a different instruction, or interrupt the child, and reset its todo list.
 
-Session IDs from events may be empty, `undefined`, or malformed. The SDK throws `Expected 'id' to be a string` if you pass garbage:
+### Rule 5 — Match `shell`, not `bash`
 
-```typescript
-if (typeof sid !== "string" || !sid.startsWith("ses_")) return
-await ctx.client.session.prompt({ path: { id: sid }, body: { ... } })
-```
+The shell tool is named `shell` in v2 (it was `bash` in 1.x). **Do match tool names per host era because a name-based guard written for `bash` never fires on v2 and your watchdog silently watches nothing.**
 
-### Rule 6 — ESC/abort race: set `pluginAbortInFlight` before calling `session.abort()`
+### Rule 6 — English-only claim patterns
 
-The `session.status` event with `"interrupted"` can arrive **BEFORE** `session.error` with `MessageAbortedError`. If you abort during this window, check the flag before treating it as user-cancel:
+**Do write done/claim detection patterns in English only because claim phrases are prompts you send and match — mixing languages produces false negatives (a model answering in Italian is not "claiming done in Italian") and the pattern list becomes unbounded.** The model's replies may be any language; your *patterns* are English.
+
+### Rule 7 — `codemode: false` for model-callable tools
+
+A tool registered without `options: { codemode: false }` is only reachable through the Code Mode `execute` runtime, not callable by the model directly. If the model itself must call your tool (a completion signal, a commit gate), set it:
 
 ```typescript
-// In ensureWatch
-w.pluginAbortInFlight = false
-w.pluginAbortAt = 0
-
-// Before aborting
-w.pluginAbortInFlight = true
-w.pluginAbortAt = Date.now()
-try {
-  await ctx.client.session.abort({ path: { id: sid } })
-} finally {
-  w.pluginAbortInFlight = false
-  w.pluginAbortAt = 0
-}
-
-// In session.error handler
-case "session.error": {
-  if (props?.error?.name === "MessageAbortedError") {
-    if (w.pluginAbortInFlight && Date.now() - w.pluginAbortAt < 1000) {
-      // Plugin-initiated abort, not user ESC
-    } else {
-      w.userCancelled = true
-    }
-  }
-  break
-}
+ctx.tool.transform((editor) => editor.add({
+  name: "task_complete",
+  description: "Signal that all work is complete",
+  options: { codemode: false },   // DIRECT, not Code Mode
+  input: { type: "object", properties: {}, additionalProperties: false },
+  execute: async (_input, toolCtx) => "acknowledged",
+}))
 ```
 
-See [`references/subagents-tools.md`](references/subagents-tools.md) for the full pattern.
+### Rule 8 — `session.synthetic()` may be rejected
+
+Some providers reject synthetic messages. **Do fall back to `ctx.session.prompt()` when `synthetic()` fails because a provider quirk must not disable your recovery path.**
 
 ---
 
-## The Context API (`ctx`)
+## Tools, Commands, Storage
 
-The `ctx` parameter is undocumented but stable across v1.18.x:
-
-```typescript
-// ctx.client — API calls
-await ctx.client.app.log({
-  body: { service: "my-plugin", level: "info", message: "..." }
-})
-
-const { data: sessions } = await ctx.client.session.list()
-const { data: statusMap } = await ctx.client.session.status()  // Record<sid, {type: "busy"|"idle"|"retry"}>
-const messages = await ctx.client.session.messages({ path: { id: sid } })
-await ctx.client.session.abort({ path: { id: sid } })
-await ctx.client.session.prompt({
-  path: { id: sid },
-  body: {
-    parts: [{ type: "text", text: "continue" }],
-    agent,   // optional: preserve selected agent
-    model,   // optional: { providerID, modelID }
-  },
-})
-
-// ctx.ui — toast notifications (TUI)
-await ctx.ui.toast({ title: "Done", message: "...", variant: "success" })
-```
-
-### `session.status()` return shape
-
-```typescript
-// status() returns { data: Record<sid, status> } where status is:
-type SessionStatus = { type: "idle" | "busy" | "retry" }
-// NEVER a bare string — always access via .type
-```
-
-### `session.list()` does NOT include status
-
-The `Session` type from `session.list()` has **no** `status` field. To check if a session is busy, call `session.status()` separately and build a `Record<sid, string>` map.
-
----
-
-## Event System
-
-Plugins receive Server-Sent Events via the `event` hook. Real event types (v1.18+):
-
-```typescript
-return {
-  event: async ({ event }) => {
-    const type = event.type as string
-    const sid = event.sessionID as string | undefined
-    const props = event.properties as Record<string, unknown> | undefined
-
-    switch (type) {
-      case "session.created":
-      case "session.updated":
-      case "session.idle":          // legacy alias of session.status=idle
-      case "session.interrupted":   // user pressed ESC
-        break
-
-      case "session.status": {
-        const status = props?.status as { type: string } | undefined
-        // status.type in "idle" | "busy" | "retry" | "interrupted"
-        break
-      }
-
-      case "session.error": {
-        const error = props?.error as { name: string; data?: { message: string } } | undefined
-        // error.name === "MessageAbortedError" → user pressed ESC
-        break
-      }
-
-      case "message.updated":
-      case "message.part.updated":
-        // props?.delta — streaming text delta
-        break
-
-      case "todo.updated": {
-        // ⚠️ props?.todos may be {} or undefined — validate with Array.isArray
-        break
-      }
-
-      case "tool.call":
-      case "tool.result":
-      case "command.executed":
-        break
-    }
-  },
-}
-```
-
----
-
-## Deep Dives
-
-The following reference files contain detailed documentation on specific topics. They are loaded on demand from `../SKILL.md`:
-
-- **Subagents & Tools** — Subagent lifecycle management, timeout patterns, abort handling, tool system API → [`references/subagents-tools.md`](references/subagents-tools.md)
-- **MCP, SDK & HTTP API** — MCP integration, SDK client usage, REST endpoints, server configuration → [`references/mcp-sdk-api.md`](references/mcp-sdk-api.md)
-- **Testing & Real-World Patterns** — Testing strategies, SDK types, debugging, production patterns → [`references/testing-patterns.md`](references/testing-patterns.md)
-- **Configuration & Publishing** — Plugin installation, options pattern, build config, npm distribution → [`references/config-publishing.md`](references/config-publishing.md)
+- **Tools**: `ctx.tool.list()`, `ctx.tool.transform((editor) => editor.add(...)/.remove(...))` — tool shape `{ name, description, input (JSON schema), options, execute }`; observe other tools' execution with `ctx.tool.hook("execute.after", cb)`.
+- **Commands**: `ctx.command.transform((cmd) => cmd.add({ name, description, execute }))` — `execute` receives `{ sessionID, prompt, delivery }`.
+- **Storage**: `ctx.storage.get/set/remove` — namespaced per plugin (you cannot read another plugin's data). Guard for `undefined`; persist recovery counters here so they survive reloads.
+- **Sending into a session**: `ctx.session.prompt({ sessionID, text })` for a visible user turn; `ctx.session.synthetic({ sessionID, text })` for no-banner injection; `ctx.session.interrupt({ sessionID, resume })` to abort (v2 `session.execution.interrupted` carries a `reason` — check it before treating an interrupt as user-cancelled).
+- **Logging**: v2 has **no `ctx.app.log`**. Write your own log file (per-line `appendFileSync` with a size cap/rotation) or plain `console` output — the server process output is the only host-provided channel.
 
 ---
 
 ## Debugging
 
-### "Unexpected server error. Check server logs for details."
+### Plugin loaded but nothing happens
 
-This is the generic TUI mask. The real error is in the log:
+1. Run `/status` inside opencode — is the plugin listed?
+2. If listed but inert: the service-context-only load (Rule 1) — check your startup line in the server output.
+3. If not listed: check the config key (plural `plugins`), the package cache (`~/.cache/opencode/packages/<name>@*`), and that the built entry file exists.
 
-```bash
-grep "level=ERROR" ~/.local/share/opencode/log/opencode.log | tail -20
-```
+### Options ignored
 
-Common causes (in order of likelihood):
+The config used a non-`plugins[].options` key — options silently default (see contract section). Print the received `ctx.options` once at startup.
 
-1. **Non-Plugin export returns null** → `null is not an object (evaluating 'N.config')` — see Rule 1
-2. **Unhandled promise rejection** in `event` hook or `setInterval` — see Rule 2
-3. **Event payload not validated** → `todos.filter is not a function` — see Rule 3
-4. **Invalid session ID** passed to SDK → `Expected 'id' to be a string` — see Rule 5
+### Event handlers never fire
 
-### Plugin not loading
+The stream disconnected and there is no reconnect — see the event-stream section. Also check you subscribed with the right `types` filter.
 
-```bash
-grep "failed to load plugin" ~/.local/share/opencode/log/opencode.log
-```
+### Wrong message shape
 
-Check:
-- `dist/index.js` exists and has `"main": "dist/index.js"` in `package.json`
-- The cache directory has the real package, not just a wrapper: `ls ~/.cache/opencode/packages/<name>@<ver>/node_modules/<name>/dist/index.js`
-- `bun.lock` in `~/.config/opencode/` resolves to the version you expect
-
-### Verify which version loaded at runtime
-
-```bash
-grep "my-plugin" ~/.local/share/opencode/log/opencode.log | tail -5
-# Look for: path=my-plugin@X.Y.Z
-```
+v2 parts arrive as granular events, not `message.updated` part streams: tool parts use `name`/`id`/`state.content[]` (an array of `{type, text}`) with status at `state.status`. Message types in history: `assistant`, `user`, `synthetic`, `idle`, `system`, `model-switched`, `compaction`.
 
 ---
 
 ## Summary Checklist
 
-Before publishing a plugin:
+Before publishing a v2 plugin:
 
-- [ ] `dist/index.js` exports ONLY `default` (and optionally a named alias of the same function)
-- [ ] `event` hook wraps async work in `.catch()`
-- [ ] All `setInterval` async bodies wrapped in try/catch or `safe()`
-- [ ] `log()` helper never rethrows
-- [ ] All event payload fields validated (`Array.isArray`, `typeof`, `?.`)
-- [ ] All SDK calls validate `sid` first
-- [ ] `session.status()` accessed via `.type`, never compared as bare string
-- [ ] Tests include source-contract assertions (not just behavioral)
-- [ ] `bun test` passes with 0 failures
-- [ ] `bun build` produces `dist/index.js` with only Plugin exports
+- [ ] Entry is `Plugin.define({ id, setup })` from `@opencode/plugin`, exporting a dispose function when it holds resources
+- [ ] Startup detects the service-context-only load and prints one plain status line
+- [ ] Config uses the plural `plugins` key with `options`; plugin falls back to reading config when `ctx.options` is empty
+- [ ] `ctx.storage`/`ctx.client`/optional session methods feature-detected, never assumed
+- [ ] Event pump reconnects after disconnects; state re-synced after reconnect
+- [ ] `session.compaction.ended` re-arms counters and latches
+- [ ] All event `data` payloads validated (`typeof`, `Array.isArray`, `?.`)
+- [ ] Every async handler and timer wrapped in a `safe()` boundary
+- [ ] Model-callable tools set `codemode: false`
+- [ ] No cross-instance state files; per-plugin state in `ctx.storage`
+- [ ] Claim/done patterns English-only
+- [ ] `bun test` passes; `bun build` produces the entry the config points at
+
+---
+
+## Deep Dives
+
+The following reference files contain detailed documentation on specific topics. They are loaded on demand from this entry file:
+
+- **Event Catalog, Subagents & Tools** — full granular event families with payloads, message/part shapes, subagent loop fingerprinting, compaction survival, tool/command APIs → [`references/subagents-tools.md`](references/subagents-tools.md)
+- **Client, SDK & MCP** — `ctx.client` usage, `{ data }` envelopes, session domain fallbacks, MCP server configuration → [`references/mcp-sdk-api.md`](references/mcp-sdk-api.md)
+- **Testing & Real-World Patterns** — mock-`ctx` tests, contract/regression tests, injectable delays, poll-based waits → [`references/testing-patterns.md`](references/testing-patterns.md)
+- **Configuration & Publishing** — config keys and options delivery, discovery paths, cache, build config, npm distribution → [`references/config-publishing.md`](references/config-publishing.md)

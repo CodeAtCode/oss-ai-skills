@@ -1,277 +1,89 @@
 <!-- Loaded on demand from ../SKILL.md -->
 
-# MCP Integration, SDK Usage & HTTP API
+# Client, SDK & MCP (v2)
+
+## The `ctx.client` — Optional Server Client
+
+`ctx` already exposes most server operations as domains (`ctx.session`, `ctx.model`, `ctx.plugin`). `ctx.client` is the raw server client for everything else, and it is **optional** — feature-detect it.
+
+**Do wrap client responses as `{ data }` envelopes because v2 client calls resolve to `{ data: ... }` — reading the result directly (without `.data`) yields `undefined` fields.**
+
+```typescript
+async function listSessions(ctx: PluginInput): Promise<SessionInfo[]> {
+  if (ctx.client && typeof ctx.client.session.list === "function") {
+    const { data } = await ctx.client.session.list()
+    return data
+  }
+  // domain fallback
+  return ctx.session.list ? ctx.session.list() : []
+}
+```
+
+### Domain-then-client fallback
+
+`ctx.session` on some hosts omits `list`, `active`, or `compact`. **Do try the domain method first, catch, then fall back to the client, catching each separately because a missing method throws and a single try/catch would mask which path failed.**
+
+```typescript
+async function callSessionApi(ctx: PluginInput, op: string, arg: unknown) {
+  const domain = (ctx.session as any)?.[op]
+  if (typeof domain === "function") {
+    try { return await domain.call(ctx.session, arg) } catch { /* fall through */ }
+  }
+  const clientOp = (ctx.client?.session as any)?.[op]
+  if (typeof clientOp === "function") {
+    return await clientOp.call(ctx.client!.session, arg)
+  }
+  throw new Error(`session.${op} unavailable on this host`)
+}
+```
+
+## Session Domain — Verified Methods
+
+| Method | Purpose |
+|--------|---------|
+| `ctx.session.prompt({ sessionID, text })` | send a visible user prompt; preserves nothing implicitly — pass agent/model explicitly when you must preserve them |
+| `ctx.session.synthetic({ sessionID, text })` | inject a message without the TUI banner; some providers reject it — fall back to `prompt` |
+| `ctx.session.context({ sessionID })` | fetch message history (parts: `text`, `tool`, `reasoning`; tool parts carry `name`, `id`, `state.content[]`, `state.status`) |
+| `ctx.session.interrupt({ sessionID, resume })` | abort the running turn; the `session.execution.interrupted` event carries a `reason` |
+| `ctx.session.active(...)` | active-session state; availability varies — feature-detect |
+| `create/get/list/remove/update/move/switchAgent/switchModel/generate/command/compact/wait` | full session operations (official docs) |
+| `ctx.session.hook("context"\|"fork"\|"prompt")` | session-scoped hooks: rewrite context, intercept forks, gate prompt admission |
+
+**Do read the model's context limit via `ctx.model.get(providerID, modelID).limit` because walking raw provider lists is a 1.x workaround — v2 exposes the limit directly.**
+
+**Do detect other plugins via `ctx.plugin.list()` because v2 removed the `config` domain — cache the result if you check repeatedly.**
 
 ## MCP Integration
 
-### What is MCP?
+MCP servers are configured in `opencode.json` and appear to the model as tools:
 
-Model Context Protocol (MCP) is a standard protocol for connecting AI models to external tools and data sources.
-
-### MCP Server Configuration
-
-```json
-// opencode.json
+```jsonc
 {
   "mcpServers": {
-    "filesystem": {
-      "command": "mcp-filesystem",
-      "args": ["--root", "/home/user/projects"],
-      "env": {}
-    },
     "github": {
       "command": "mcp-github",
       "args": [],
-      "env": {
-        "GITHUB_TOKEN": "${GITHUB_TOKEN}"
-      }
-    },
-    "database": {
-      "command": "mcp-postgres",
-      "args": ["postgresql://localhost/mydb"]
+      "env": { "GITHUB_TOKEN": "${GITHUB_TOKEN}" }
     }
   }
 }
 ```
 
-### Creating MCP Server
+- `${VAR}` in `env` expands from the environment.
+- MCP tool calls surface in the event stream as `session.tool.*` events like any other tool — a plugin that watches tool activity sees MCP tools under their registered names.
+- To publish your own MCP server, follow the Model Context Protocol SDK for your language; OpenCode consumes standard stdio servers, no plugin code required.
 
-```typescript
-// Custom MCP server
-import { Server } from '@modelcontextprotocol/sdk/server'
-import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio'
+Docs: <https://opencode.ai/docs/mcp-servers/>
 
-const server = new Server({
-  name: 'my-mcp-server',
-  version: '1.0.0'
-}, {
-  capabilities: {
-    tools: {}
-  }
-})
+## What v2 Removed (Do Not Port)
 
-// Register tools
-server.setRequestHandler('tools/list', async () => {
-  return {
-    tools: [
-      {
-        name: 'my_tool',
-        description: 'My custom tool',
-        inputSchema: {
-          type: 'object',
-          properties: {
-            query: { type: 'string' }
-          },
-          required: ['query']
-        }
-      }
-    ]
-  }
-})
+**Do not port these 1.x APIs because they do not exist in v2 and calls fail or silently no-op:**
 
-server.setRequestHandler('tools/call', async (request) => {
-  const { name, arguments: args } = request.params
-  
-  if (name === 'my_tool') {
-    const result = await processQuery(args.query)
-    return {
-      content: [{ type: 'text', text: result }]
-    }
-  }
-  
-  throw new Error(`Unknown tool: ${name}`)
-})
-
-// Start server
-const transport = new StdioServerTransport()
-await server.connect(transport)
-```
-
-### MCP Tool Usage
-
-```typescript
-// Access MCP tools from OpenCode
-import { useMcpTools } from '@opencode-ai/plugin'
-
-const githubTools = await useMcpTools('github')
-
-// List available tools
-const tools = await githubTools.list()
-// [{ name: 'create_issue', description: '...', inputSchema: {...} }, ...]
-
-// Call a tool
-const result = await githubTools.call('create_issue', {
-  owner: 'myorg',
-  repo: 'myrepo',
-  title: 'New Issue',
-  body: 'Issue description'
-})
-```
-
----
-
-## SDK Usage
-
-### @opencode-ai/sdk
-
-```typescript
-import { OpenCodeClient } from '@opencode-ai/sdk'
-
-// Create client
-const client = new OpenCodeClient({
-  baseUrl: 'http://localhost:3000',
-  apiKey: 'your-api-key'
-})
-
-// Send message
-const response = await client.chat({
-  message: 'Explain this code',
-  files: ['./src/index.ts']
-})
-
-// Stream response
-for await (const chunk of client.chatStream({
-  message: 'Write a function'
-})) {
-  process.stdout.write(chunk.content)
-}
-
-// Execute tool
-const result = await client.executeTool({
-  name: 'read_file',
-  args: { path: './src/main.ts' }
-})
-
-// Create session
-const session = await client.createSession({
-  model: 'claude-3-opus',
-  systemPrompt: 'You are a helpful coding assistant'
-})
-
-// Continue conversation
-const reply = await session.sendMessage('Add error handling')
-```
-
-### SDK Client Options
-
-```typescript
-interface ClientOptions {
-  // API endpoint
-  baseUrl?: string
-  
-  // Authentication
-  apiKey?: string
-  
-  // Model configuration
-  model?: string
-  
-  // Timeout in milliseconds
-  timeout?: number
-  
-  // Retry configuration
-  retries?: number
-  
-  // Custom headers
-  headers?: Record<string, string>
-}
-```
-
----
-
-## HTTP Server & REST API
-
-### Server Configuration
-
-```typescript
-// Server setup
-import { createServer } from '@opencode-ai/server'
-
-const server = createServer({
-  port: 3000,
-  host: '0.0.0.0',
-  
-  // Authentication
-  auth: {
-    type: 'api-key',
-    keys: ['secret-key-1', 'secret-key-2']
-  },
-  
-  // CORS
-  cors: {
-    origins: ['http://localhost:5173'],
-    methods: ['GET', 'POST', 'PUT', 'DELETE']
-  },
-  
-  // Rate limiting
-  rateLimit: {
-    windowMs: 60000,
-    max: 100
-  }
-})
-
-await server.start()
-```
-
-### REST API Endpoints
-
-```typescript
-// Chat endpoint
-POST /api/chat
-{
-  "message": "string",
-  "session_id": "string?",
-  "files": ["string"]?,
-  "model": "string?"
-}
-
-// Response
-{
-  "content": "string",
-  "session_id": "string",
-  "tool_calls": [...]
-}
-
-// Streaming
-POST /api/chat/stream
-// Returns SSE stream
-
-// Tool execution
-POST /api/tools/execute
-{
-  "name": "string",
-  "args": { ... }
-}
-
-// Session management
-GET  /api/sessions
-POST /api/sessions
-GET  /api/sessions/:id
-DELETE /api/sessions/:id
-
-// Models
-GET /api/models
-
-// Configuration
-GET /api/config
-PUT /api/config
-```
-
-### API Client Example
-
-```typescript
-// Using fetch
-const response = await fetch('http://localhost:3000/api/chat', {
-  method: 'POST',
-  headers: {
-    'Content-Type': 'application/json',
-    'Authorization': 'Bearer your-api-key'
-  },
-  body: JSON.stringify({
-    message: 'Hello, OpenCode!',
-    model: 'claude-3-opus'
-  })
-})
-
-const data = await response.json()
-console.log(data.content)
-```
+| 1.x API | v2 replacement |
+|---------|----------------|
+| `ctx.client.app.log(...)` | own log file or `console` output |
+| `ctx.config.get()` (config domain) | `ctx.plugin.list()` + read config file directly |
+| `todo.updated` event + built-in todo tools | rebuild the list from `todowrite` tool parts via `ctx.session.context()` / `session.tool.*` events |
+| `message.updated` part streaming | granular `session.text.*` / `session.tool.*` / `session.reasoning.*` events |
+| `session.status()` status map | `session.execution.*` events + `ctx.session.active()` |
+| `session.summarize()` | `ctx.session.compact()` / `session.compaction.*` events |

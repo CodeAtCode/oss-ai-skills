@@ -1,58 +1,65 @@
 <!-- Loaded on demand from ../SKILL.md -->
 
-# Configuration, Build & Publishing
+# Configuration, Build & Publishing (v2)
 
 ## Configuration
 
 ### Install a plugin
 
-In `~/.config/opencode/opencode.json`:
+In `~/.config/opencode/opencode.json` (or `opencode.jsonc`, or the project's `.opencode/` config). Requires opencode 2.0.5+:
 
 ```jsonc
 {
-  "plugin": [
-    "my-plugin@1.0.0",                    // from npm
-    "file:///abs/path/to/dist/index.js",  // local development
-    ["file:///abs/path/to/dist/index.js", { "enabled": true, "debug": true }]  // with options
-  ],
-  "autoupdate": true
+  "plugins": [
+    "my-plugin@1.0.0",                       // from npm
+    "./local-plugin",                        // local: must start with ./ or ../, resolved relative to the config file
+    { "package": "my-plugin", "options": { "timeoutMs": 30000, "enabled": true } },  // with options
+    "-other-plugin"                          // disable directive; matched against the plugin's exported id ("*" disables all)
+  ]
 }
 ```
 
-Options are passed as the second argument to the Plugin function. With `autoupdate: true`, the highest semver version in the npm registry wins.
+**Do put options in the object form under the plural `plugins` key because options reach a v2 plugin only via `plugins[].options` — every other placement loads the plugin with options silently at defaults.**
 
-### Plugin options pattern
+### The options-fallback pattern
+
+Because a mis-keyed config silently drops options, a production plugin reads the config itself when it receives none:
 
 ```typescript
-export const MyPlugin: Plugin = async (ctx, options = {}) => {
-  const enabled = options.enabled !== false   // default true
-  const timeout = options.timeoutMs ?? 30_000
-
-  if (!enabled) {
-    return { event: async () => {}, config: async () => {} }
+setup(ctx) {
+  let options = ctx.options ?? {}
+  if (Object.keys(options).length === 0) {
+    // config may have used a legacy/other key — read the file once
+    for (const candidate of ["~/.config/opencode/opencode.json", "~/.config/opencode/opencode.jsonc"]) {
+      const parsed = readConfigIfExists(candidate)   // JSONC-tolerant parse
+      const block = parsed?.plugins?.find((p) => typeof p === "object" && p.package === "my-plugin")
+      if (block?.options) { options = block.options; break }
+    }
   }
-  // ...
+  // ...proceed with options
 }
 ```
 
-### Two install locations — know the difference
-
-OpenCode resolves plugins from **two** places. Updates must touch both or you get stale loads:
+### Discovery locations
 
 | Location | Purpose |
 |----------|---------|
-| `~/.cache/opencode/packages/<name>@<ver>/` | Download cache. Contains `node_modules/`, `dist/`, `package-lock.json`. |
-| `~/.config/opencode/node_modules/<name>/` | Runtime resolution via `bun.lock` + `package.json` in `~/.config/opencode/`. |
+| `plugins[]` in `opencode.json`/`opencode.jsonc` | npm packages and local paths (`./`, `../`) |
+| `.opencode/plugins/` (project) | direct `.ts`/`.js` files and immediate package dirs |
+| `~/.config/opencode/plugins/` | user-level plugin files and packages |
+| `~/.cache/opencode/packages/<name>@*` | download cache for npm packages |
 
-The `~/.config/opencode/package.json` caret-pins versions (e.g. `"my-opencode-plugin": "^1.0.15"`), and `bun.lock` locks resolution. To force a specific version: edit `package.json`, delete `bun.lock`, run `bun install` in `~/.config/opencode/`.
-
-To clear all cached versions and force a fresh download:
+To force a fresh copy after publishing a new version:
 
 ```bash
-rm -rf ~/.cache/opencode/packages/my-opencode-plugin@*
-rm -rf ~/.local/share/reflex/bun/install/cache/my-opencode-plugin@*
-cd ~/.config/opencode && bun install
+rm -rf ~/.cache/opencode/packages/my-plugin@*
 ```
+
+then restart opencode (or re-run the config reload) so the package is fetched again.
+
+### Verify what loaded
+
+Run `/status` inside opencode — it lists loaded plugins. **Do not treat "no load error" as "active" — a config-plugin service-context load produces no error while leaving the plugin inert** (see the entry file's loader-trap section).
 
 ---
 
@@ -70,25 +77,30 @@ cd ~/.config/opencode && bun install
     "test": "bun test",
     "prepublishOnly": "bun run build"
   },
-  "files": ["dist/index.js", "README.md", "LICENSE"],
+  "files": ["dist", "README.md", "LICENSE"],
   "dependencies": {
-    "@opencode-ai/plugin": "latest"
+    "@opencode/plugin": "latest"
   },
   "devDependencies": {
-    "@opencode-ai/sdk": "latest",
     "@types/bun": "latest",
     "typescript": "latest"
   }
 }
 ```
 
-> `--target bun` is required — OpenCode runs on bun. The output is a single bundled `dist/index.js` (a virtual filesystem `/$bunfs/root/...`).
+> `--target bun` is required — OpenCode runs on bun, and the plugin runs inside the host process. The output is a single bundled entry file.
+
+**Do import from `@opencode/plugin` (not `@opencode-ai/plugin`) because the 1.x package does not define `Plugin.define` and the v2 host expects the v2 entry shape.** If the exact types are not on this machine, mirror the contract in a local interface (the production plugin defines its own `PluginInput` mirroring the shipped `app.ts`) and feature-detect at runtime.
+
+### One package, two host generations
+
+A single npm package can serve both 1.x and 2.x hosts: the entry exports both shapes and dispatches by context shape — `ctx.app.version` present → v2 `setup(ctx)`; `ctx.serverUrl` or `ctx.client.session` present → 1.x loader; a service-only context (no event stream) → inert. The production reference for this dispatch is `opencode-auto-resume`'s `src/dispatch.ts` on GitHub. Keep the v2 build at a separate output (e.g. `dist/v2/index.js`) and point the right entry per host.
 
 ---
 
 ## Publishing & Distribution
 
-### Package Structure
+### Package structure
 
 ```
 my-opencode-plugin/
@@ -101,47 +113,12 @@ my-opencode-plugin/
 └── README.md
 ```
 
-### package.json
-
-```json
-{
-  "name": "opencode-plugin-mytool",
-  "version": "1.0.0",
-  "main": "dist/index.js",
-  "types": "dist/index.d.ts",
-  "peerDependencies": {
-    "@opencode-ai/plugin": "^1.0.0"
-  },
-  "keywords": [
-    "opencode",
-    "plugin",
-    "ai",
-    "coding-assistant"
-  ]
-}
-```
-
 ### Publishing to npm
 
 ```bash
-# Build
-npm run build
-
-# Test
+npm run build   # produces dist/index.js
 npm test
-
-# Publish
 npm publish --access public
 ```
 
-### Local Development
-
-```bash
-# Link for local testing
-npm link
-
-# In opencode config
-{
-  "plugins": ["opencode-plugin-mytool"]
-}
-```
+**Do document the config key and the options block in the README because most "my options are ignored" reports are config-key mistakes, not code bugs.** Include the `/status` verification step in the install instructions.
